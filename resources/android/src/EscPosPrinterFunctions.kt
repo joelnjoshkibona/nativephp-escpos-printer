@@ -1,267 +1,363 @@
 package com.blutrixx.plugins.escposprinter
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.content.res.AssetManager
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Base64
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import com.dantsu.escposprinter.EscPosPrinter
 import com.dantsu.escposprinter.connection.bluetooth.BluetoothConnection
 import com.dantsu.escposprinter.textparser.PrinterTextParserImg
 import com.nativephp.mobile.bridge.BridgeFunction
 
+/**
+ * Bluetooth ESC/POS thermal printers (58 mm, 203 dpi, 32 characters a line), through DantSu's ESCPOS-ThermalPrinter.
+ * Callable from PHP (the facade) or straight from a web view (POST /_native/api/call). One printer connection is kept
+ * for the app's life.
+ *
+ * Setting a printer up from inside the app: Status, EnableBluetooth (Android's own "turn on Bluetooth?" question),
+ * Scan + Found (paired printers and the ones nearby), Pair (Android asks the printer's PIN when it has one), Connect.
+ * Permissions: Android 12 and later ask "nearby devices" (BLUETOOTH_CONNECT, BLUETOOTH_SCAN with neverForLocation, so no
+ * location); older versions grant BLUETOOTH / BLUETOOTH_ADMIN at install and need location only to search.
+ *
+ * v2: errors are short fixed codes, never sentences or data from the print: permission, no-bluetooth, bluetooth-off,
+ * no-printer, not-connected, print-failed, nothing-to-print, no-logo, scan-failed, pair-failed. An app translates them.
+ */
 object EscPosPrinterFunctions {
 
     private const val TAG = "EscPosPrinter"
+    private const val REQUEST_CODE = 4710
 
-    // Shared state across bridge functions
     private var printer: EscPosPrinter? = null
     private var bluetoothConnection: BluetoothConnection? = null
+    private var deviceName: String? = null
 
-    private const val DEFAULT_PRINTER_DPI = 203
-    private const val DEFAULT_PRINTER_WIDTH = 48f
-    private const val DEFAULT_PRINTER_CHARS_PER_LINE = 32
+    private const val PRINTER_DPI = 203
+    private const val PRINTER_WIDTH_MM = 48f
+    private const val PRINTER_CHARS_PER_LINE = 32
 
-    /**
-     * We only ever connect to already-bonded Bluetooth devices (no discovery/
-     * scanning), so there is no need for ACCESS_FINE/COARSE_LOCATION or
-     * BLUETOOTH_SCAN — those were legacy leftovers and are no longer declared
-     * in nativephp.json.
-     *
-     * On API < 31 (Build.VERSION_CODES.S), BLUETOOTH / BLUETOOTH_ADMIN are
-     * normal (install-time) permissions granted automatically at install —
-     * there's nothing to check at runtime.
-     *
-     * On API >= 31, connecting to a bonded device requires the runtime
-     * permission BLUETOOTH_CONNECT.
-     */
-    private fun hasPermissions(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            return true
+    /** To use paired printers: BLUETOOTH_CONNECT on Android 12+, nothing before (BLUETOOTH is granted at install). */
+    private fun needed(): List<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) listOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyList()
+
+    /** To search for printers nearby: BLUETOOTH_SCAN on Android 12+, location before. */
+    private fun neededToScan(): List<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) listOf(Manifest.permission.BLUETOOTH_SCAN) else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    private fun granted(context: Context, permissions: List<String>): Boolean =
+        permissions.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun hasPermissions(context: Context): Boolean = granted(context, needed())
+
+    private fun adapter(context: Context): BluetoothAdapter? =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+    /** The paired devices, or an error word: "permission", "no-bluetooth", "bluetooth-off". */
+    private fun bonded(context: Context): kotlin.Pair<List<BluetoothDevice>, String?> {
+        if (!hasPermissions(context)) return kotlin.Pair(emptyList(), "permission")
+        val adapter = adapter(context) ?: return kotlin.Pair(emptyList(), "no-bluetooth")
+        if (!adapter.isEnabled) return kotlin.Pair(emptyList(), "bluetooth-off")
+        return try {
+            kotlin.Pair(adapter.bondedDevices?.toList() ?: emptyList(), null)
+        } catch (e: SecurityException) {
+            kotlin.Pair(emptyList(), "permission")
         }
-
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.BLUETOOTH_CONNECT
-        ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun label(device: BluetoothDevice): String =
+        try { device.name ?: device.address } catch (e: SecurityException) { device.address }
+
+    /** { granted } to use paired printers, { scan } to search for new ones. */
     class CheckPermissions(private val context: Context) : BridgeFunction {
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> =
+            mapOf("granted" to hasPermissions(context), "scan" to granted(context, neededToScan()))
+    }
+
+    /** Asks Android for whatever is missing of both (one question on Android 12+: "nearby devices"). */
+    class RequestPermissions(private val activity: FragmentActivity) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val missing = (needed() + neededToScan()).filter { ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED }
+            if (missing.isEmpty()) return mapOf("granted" to true, "asked" to false)
+            activity.runOnUiThread { ActivityCompat.requestPermissions(activity, missing.toTypedArray(), REQUEST_CODE) }
+            return mapOf("granted" to false, "asked" to true)
+        }
+    }
+
+    /** Where setting up stands: { bluetooth: on|off|none, granted, scan, connected, device }. */
+    class Status(private val context: Context) : BridgeFunction {
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val adapter = adapter(context)
+            val bluetooth = when {
+                adapter == null -> "none"
+                adapter.isEnabled -> "on"
+                else -> "off"
+            }
+            val connected = printer != null && bluetoothConnection?.isConnected == true
+            return mapOf(
+                "bluetooth" to bluetooth,
+                "granted" to hasPermissions(context),
+                "scan" to granted(context, neededToScan()),
+                "connected" to connected,
+                "device" to (if (connected) deviceName ?: "" else ""),
+            )
+        }
+    }
+
+    /** Shows Android's own "turn on Bluetooth?" question: { enabled: true } when it is on already, else { asked }. */
+    class EnableBluetooth(private val activity: FragmentActivity) : BridgeFunction {
+        @SuppressLint("MissingPermission")
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val adapter = adapter(activity) ?: return mapOf("error" to "no-bluetooth")
+            if (adapter.isEnabled) return mapOf("enabled" to true)
+            if (!hasPermissions(activity)) return mapOf("error" to "permission")
             return try {
-                val granted = hasPermissions(context)
-                mapOf("granted" to granted)
-            } catch (e: Exception) {
-                Log.e(TAG, "CheckPermissions error: ${e.message}")
-                mapOf("error" to (e.message ?: "Failed to check permissions"))
+                activity.runOnUiThread {
+                    try {
+                        activity.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "enable question failed: ${e.javaClass.simpleName}")
+                    }
+                }
+                mapOf("enabled" to false, "asked" to true)
+            } catch (e: SecurityException) {
+                mapOf("error" to "permission")
             }
         }
     }
 
-    class RequestPermissions(private val context: Context) : BridgeFunction {
+    /* ---------------------------------------------------------------- searching and pairing (from DevBiz D212) */
+
+    private class Seen(val name: String, val address: String, val likely: Boolean)
+
+    /** Devices of the current search (paired ones first, then each one heard), in that order; read by Found. */
+    private val seen = LinkedHashMap<String, Seen>()
+    private var listener: BroadcastReceiver? = null
+    private val main = Handler(Looper.getMainLooper())
+    private const val SEARCH_SECONDS = 20L
+
+    /** A printer says so in its class, or in the name most cheap 58 mm ones carry. Only used to list likely ones first. */
+    @SuppressLint("MissingPermission")
+    private fun looksLikePrinter(device: BluetoothDevice): Boolean {
+        val major = try { device.bluetoothClass?.majorDeviceClass } catch (e: SecurityException) { null }
+        if (major == BluetoothClass.Device.Major.IMAGING) return true
+        val name = try { device.name } catch (e: SecurityException) { null } ?: return false
+        return Regex("print|pos|rpp|mtp|pt-?\\d|thermal|receipt|m1k|zj-|gp-|xp-|bt-?p", RegexOption.IGNORE_CASE).containsMatchIn(name)
+    }
+
+    private fun remember(device: BluetoothDevice) {
+        val name = try { device.name } catch (e: SecurityException) { null }.orEmpty()
+        synchronized(seen) { seen[device.address] = Seen(name, device.address, looksLikePrinter(device)) }
+    }
+
+    private fun listen(context: Context) {
+        if (listener != null) return
+        val app = context.applicationContext
+        listener = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                if (intent.action != BluetoothDevice.ACTION_FOUND) return
+                @Suppress("DEPRECATION")
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                remember(device)
+            }
+        }
+        ContextCompat.registerReceiver(app, listener, IntentFilter(BluetoothDevice.ACTION_FOUND), ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    /** Starts a search (it stops by itself after 20 seconds); the paired devices are listed straight away. { started } | { error } */
+    class Scan(private val context: Context) : BridgeFunction {
+        @SuppressLint("MissingPermission")
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val adapter = adapter(context) ?: return mapOf("error" to "no-bluetooth")
+            if (!adapter.isEnabled) return mapOf("error" to "bluetooth-off")
+            if (!hasPermissions(context) || !granted(context, neededToScan())) return mapOf("error" to "permission")
             return try {
-                val granted = hasPermissions(context)
-                if (granted) {
-                    mapOf("granted" to true)
-                } else {
-                    mapOf("granted" to false, "message" to "Bluetooth permissions required. Please enable in Settings.")
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "RequestPermissions error: ${e.message}")
-                mapOf("error" to (e.message ?: "Failed to request permissions"))
+                listen(context)
+                synchronized(seen) { seen.clear() }
+                adapter.bondedDevices?.forEach { remember(it) }
+                if (adapter.isDiscovering) adapter.cancelDiscovery()
+                if (!adapter.startDiscovery()) return mapOf("error" to "scan-failed")
+                main.postDelayed({ try { if (adapter.isDiscovering) adapter.cancelDiscovery() } catch (_: SecurityException) {} }, SEARCH_SECONDS * 1000)
+                mapOf("started" to true)
+            } catch (e: SecurityException) {
+                mapOf("error" to "permission")
+            }
+        }
+    }
+
+    /** What the search has so far: { scanning, devices: [{ name, address, bond: none|bonding|bonded, likely }] }, printers first. */
+    class Found(private val context: Context) : BridgeFunction {
+        @SuppressLint("MissingPermission")
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val adapter = adapter(context) ?: return mapOf("scanning" to false, "devices" to emptyList<Any>())
+            return try {
+                val heard = synchronized(seen) { seen.values.toList() }
+                val devices = heard.map {
+                    val state = when (adapter.getRemoteDevice(it.address).bondState) {
+                        BluetoothDevice.BOND_BONDED -> "bonded"
+                        BluetoothDevice.BOND_BONDING -> "bonding"
+                        else -> "none"
+                    }
+                    mapOf("name" to it.name, "address" to it.address, "bond" to state, "likely" to it.likely)
+                }.sortedWith(
+                    compareByDescending<Map<String, Any>> { it["likely"] as Boolean }
+                        .thenByDescending { it["bond"] == "bonded" }
+                        .thenByDescending { (it["name"] as String).isNotEmpty() }
+                )
+                mapOf("scanning" to adapter.isDiscovering, "devices" to devices)
+            } catch (e: SecurityException) {
+                mapOf("scanning" to false, "devices" to emptyList<Any>())
+            }
+        }
+    }
+
+    class StopScan(private val context: Context) : BridgeFunction {
+        @SuppressLint("MissingPermission")
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            try { adapter(context)?.takeIf { it.isDiscovering }?.cancelDiscovery() } catch (_: SecurityException) {}
+            return mapOf("stopped" to true)
+        }
+    }
+
+    /** Asks Android to pair with { address } (Android shows its own PIN or confirm question when the printer needs one). { bond } | { error } */
+    class Pair(private val context: Context) : BridgeFunction {
+        @SuppressLint("MissingPermission")
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val address = (parameters["address"] as? String)?.trim().orEmpty()
+            if (!BluetoothAdapter.checkBluetoothAddress(address)) return mapOf("error" to "pair-failed")
+            val adapter = adapter(context) ?: return mapOf("error" to "no-bluetooth")
+            if (!adapter.isEnabled) return mapOf("error" to "bluetooth-off")
+            if (!hasPermissions(context)) return mapOf("error" to "permission")
+            return try {
+                val device = adapter.getRemoteDevice(address)
+                if (device.bondState == BluetoothDevice.BOND_BONDED) return mapOf("bond" to "bonded")
+                if (adapter.isDiscovering) adapter.cancelDiscovery() // pairing is slow and unreliable while searching
+                if (device.bondState != BluetoothDevice.BOND_BONDING && !device.createBond()) return mapOf("error" to "pair-failed")
+                mapOf("bond" to "bonding")
+            } catch (e: SecurityException) {
+                mapOf("error" to "permission")
+            } catch (e: IllegalArgumentException) {
+                mapOf("error" to "pair-failed")
             }
         }
     }
 
     class Connect(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
-            return try {
-                if (!hasPermissions(context)) {
-                    return mapOf("error" to "Bluetooth permissions not granted")
+            val (devices, error) = bonded(context)
+            if (error != null) return mapOf("error" to error)
+            val wanted = (parameters["address"] as? String)?.takeIf { it.isNotEmpty() }
+            val candidates = if (wanted != null) devices.filter { it.address == wanted } else devices
+            if (candidates.isEmpty()) return mapOf("error" to "no-printer")
+
+            for (device in candidates) {
+                try {
+                    val connection = BluetoothConnection(device).connect()
+                    bluetoothConnection = connection
+                    printer = EscPosPrinter(connection, PRINTER_DPI, PRINTER_WIDTH_MM, PRINTER_CHARS_PER_LINE)
+                    deviceName = label(device)
+                    Log.d(TAG, "connected")
+                    return mapOf("device" to deviceName!!, "address" to device.address)
+                } catch (e: Exception) {
+                    Log.w(TAG, "a paired device did not answer: ${e.javaClass.simpleName}")
                 }
-
-                val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-                val bluetoothAdapter = bluetoothManager.adapter
-                    ?: return mapOf("error" to "Device doesn't support Bluetooth")
-
-                if (!bluetoothAdapter.isEnabled) {
-                    return mapOf("error" to "Bluetooth is not enabled")
-                }
-
-                var connectedDevice: String? = null
-
-                bluetoothAdapter.bondedDevices?.firstOrNull { device ->
-                    try {
-                        bluetoothConnection = BluetoothConnection(device)
-                        val isConnected = bluetoothConnection?.connect()
-                        if (isConnected != null) {
-                            connectedDevice = device.name ?: device.address
-                            true
-                        } else {
-                            false
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to connect to ${device.name}: ${e.message}")
-                        false
-                    }
-                }
-
-                if (connectedDevice != null) {
-                    printer = EscPosPrinter(
-                        bluetoothConnection,
-                        DEFAULT_PRINTER_DPI,
-                        DEFAULT_PRINTER_WIDTH,
-                        DEFAULT_PRINTER_CHARS_PER_LINE
-                    )
-                    Log.d(TAG, "Connected to $connectedDevice")
-                    mapOf("device" to connectedDevice!!)
-                } else {
-                    bluetoothConnection = null
-                    mapOf("error" to "No printer found among paired devices")
-                }
-            } catch (e: Exception) {
-                bluetoothConnection = null
-                printer = null
-                Log.e(TAG, "Connect error: ${e.message}")
-                mapOf("error" to (e.message ?: "Connection failed"))
             }
+            bluetoothConnection = null
+            printer = null
+            deviceName = null
+            return mapOf("error" to "no-printer")
         }
     }
 
     class Disconnect(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
-            return try {
-                bluetoothConnection?.disconnect()
-                printer = null
-                bluetoothConnection = null
-                mapOf("disconnected" to true)
-            } catch (e: Exception) {
-                mapOf("error" to (e.message ?: "Disconnect failed"))
-            }
+            try { bluetoothConnection?.disconnect() } catch (e: Exception) { /* closed already */ }
+            printer = null
+            bluetoothConnection = null
+            deviceName = null
+            return mapOf("disconnected" to true)
         }
     }
 
     class IsConnected(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
-            return try {
-                val connected = printer != null && bluetoothConnection != null
-                mapOf("connected" to connected)
-            } catch (e: Exception) {
-                mapOf("error" to (e.message ?: "Connection check failed"))
-            }
+            val connected = printer != null && bluetoothConnection?.isConnected == true
+            return mapOf("connected" to connected, "device" to (if (connected) deviceName ?: "" else ""))
         }
     }
 
     class GetPrinters(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
-            return try {
-                if (!hasPermissions(context)) {
-                    return mapOf("error" to "Bluetooth permissions not granted")
-                }
-
-                val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-                val bluetoothAdapter = bluetoothManager.adapter
-                    ?: return mapOf("error" to "Device doesn't support Bluetooth")
-
-                if (!bluetoothAdapter.isEnabled) {
-                    return mapOf("error" to "Bluetooth is not enabled")
-                }
-
-                val deviceList = bluetoothAdapter.bondedDevices?.map { device ->
-                    mapOf("name" to (device.name ?: "Unknown Device"), "address" to device.address)
-                } ?: emptyList()
-
-                mapOf("printers" to deviceList)
-            } catch (e: Exception) {
-                Log.e(TAG, "GetPrinters error: ${e.message}")
-                mapOf("error" to (e.message ?: "Failed to list printers"))
-            }
+            val (devices, error) = bonded(context)
+            if (error != null) return mapOf("error" to error, "printers" to emptyList<Map<String, String>>())
+            return mapOf("printers" to devices.map { mapOf("name" to label(it), "address" to it.address) })
         }
     }
 
     class Print(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val commands = parameters["commands"] as? String ?: return mapOf("error" to "nothing-to-print")
+            val current = printer ?: return mapOf("error" to "not-connected")
             return try {
-                val commands = parameters["commands"] as? String
-                    ?: return mapOf("error" to "No print commands provided")
-
-                val currentPrinter = printer
-                    ?: return mapOf("error" to "Printer not connected. Please connect a Bluetooth printer first.")
-
-                currentPrinter.printFormattedText("[L]\n[L]\n" + commands + "[L]\n[L]\n")
-                Log.d(TAG, "Print successful")
+                current.printFormattedText("[L]\n[L]\n$commands[L]\n[L]\n")
                 mapOf("printed" to true)
             } catch (e: Exception) {
-                Log.e(TAG, "Print error: ${e.message}")
-                mapOf("error" to (e.message ?: "Print failed"))
+                Log.e(TAG, "print failed: ${e.javaClass.simpleName}")
+                mapOf("error" to "print-failed")
             }
         }
     }
 
     class TestPrint(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val current = printer ?: return mapOf("error" to "not-connected")
+            val title = (parameters["title"] as? String)?.takeIf { it.isNotBlank() }?.take(32) ?: "ESC/POS printer"
+            val text = "[C]<b>TEST PRINT</b>\n[C]================================\n[L]$title\n[L]${java.util.Date()}\n[C]================================\n"
             return try {
-                val currentPrinter = printer
-                    ?: return mapOf("error" to "Printer not connected")
-
-                val testCommands = """
-                    [C]TEST PRINT
-                    [C]================
-                    [L]Blutrixx App
-                    [L]NativePHP Printer Test
-                    [L]Date: ${java.util.Date()}
-                    [C]================
-
-
-                """.trimIndent()
-
-                currentPrinter.printFormattedText("[L]\n[L]\n" + testCommands + "[L]\n[L]\n")
+                current.printFormattedText("[L]\n[L]\n$text[L]\n[L]\n")
                 mapOf("printed" to true)
             } catch (e: Exception) {
-                Log.e(TAG, "TestPrint error: ${e.message}")
-                mapOf("error" to (e.message ?: "Test print failed"))
+                Log.e(TAG, "test print failed: ${e.javaClass.simpleName}")
+                mapOf("error" to "print-failed")
             }
         }
     }
 
+    /**
+     * The printer's hex picture of a logo, for an <img> line: { image } (the image itself, base64 PNG or JPEG, so an app
+     * can keep its logo in its own code) or { filename } (a file in the app's Android assets/images/). No default logo.
+     */
     class ConvertLogo(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val current = printer ?: return mapOf("error" to "not-connected")
+            val image = (parameters["image"] as? String)?.substringAfter("base64,")?.takeIf { it.isNotBlank() }
+            val filename = (parameters["filename"] as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9._-]+")) }
             return try {
-                val assetManager: AssetManager = context.assets
-
-                // Accept a filename parameter; default to logo.png
-                val filename = (parameters["filename"] as? String)?.takeIf { it.isNotEmpty() } ?: "logo.png"
-
-                val assetFiles = assetManager.list("images")
-                if (assetFiles == null || !assetFiles.contains(filename)) {
-                    return mapOf("error" to "Image not found in assets/images/$filename")
-                }
-
-                val inputStream = assetManager.open("images/$filename")
-                val bitmap = BitmapFactory.decodeStream(inputStream)
-                inputStream.close()
-
-                if (bitmap == null) {
-                    return mapOf("error" to "Failed to decode image: $filename")
-                }
-
-                val hexString = PrinterTextParserImg.bitmapToHexadecimalString(printer, bitmap)
-
-                if (hexString.isNullOrEmpty()) {
-                    return mapOf("error" to "Generated hex string is empty")
-                }
-
-                mapOf("hex" to hexString)
+                val bitmap = when {
+                    image != null -> Base64.decode(image, Base64.DEFAULT).let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                    filename != null && context.assets.list("images")?.contains(filename) == true ->
+                        context.assets.open("images/$filename").use { BitmapFactory.decodeStream(it) }
+                    else -> null
+                } ?: return mapOf("error" to "no-logo")
+                val hex = PrinterTextParserImg.bitmapToHexadecimalString(current, bitmap)
+                if (hex.isNullOrEmpty()) mapOf("error" to "no-logo") else mapOf("hex" to hex)
             } catch (e: Exception) {
-                Log.e(TAG, "ConvertLogo error: ${e.message}")
-                mapOf("error" to (e.message ?: "Failed to convert logo"))
+                Log.e(TAG, "logo failed: ${e.javaClass.simpleName}")
+                mapOf("error" to "no-logo")
             }
         }
     }

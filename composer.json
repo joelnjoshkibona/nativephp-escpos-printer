@@ -1,6 +1,6 @@
 {
     "name": "blutrixx/nativephp-escpos-printer",
-    "description": "NativePHP plugin for ESC/POS Bluetooth thermal printer communication",
+    "description": "NativePHP Mobile plugin for Bluetooth ESC/POS thermal receipt printers",
     "type": "nativephp-plugin",
     "license": "proprietary",
     "autoload": {
@@ -20,6 +20,6 @@
     },
     "require": {
         "php": "^8.2",
-        "nativephp/mobile": "^3.3 || ^4.0"
+        "nativephp/mobile": "^4.0"
     }
 }

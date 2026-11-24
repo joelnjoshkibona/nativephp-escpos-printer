@@ -14,9 +14,10 @@ class EscPosPrinter
         return $this->call('EscPosPrinter.RequestPermissions');
     }
 
-    public function connect(): array
+    /** Connects to the paired printer with this address, else the first paired device that answers. */
+    public function connect(?string $address = null): array
     {
-        return $this->call('EscPosPrinter.Connect');
+        return $this->call('EscPosPrinter.Connect', $address ? ['address' => $address] : []);
     }
 
     public function disconnect(): array
@@ -73,14 +74,14 @@ class EscPosPrinter
         return $this->call('EscPosPrinter.Print', ['commands' => $commands]);
     }
 
-    public function testPrint(): array
+    public function testPrint(?string $title = null): array
     {
         $connectionResult = $this->ensureConnected();
         if (isset($connectionResult['error'])) {
             return $connectionResult;
         }
 
-        return $this->call('EscPosPrinter.TestPrint');
+        return $this->call('EscPosPrinter.TestPrint', $title ? ['title' => $title] : []);
     }
 
     /**
@@ -131,6 +132,14 @@ class EscPosPrinter
         return $this->call('EscPosPrinter.ConvertLogo', ['filename' => $filename]);
     }
 
+    /**
+     * Convert an image given as base64 (PNG or JPEG; a data: URL works too) to an ESC/POS hex string.
+     */
+    public function convertLogoImage(string $base64): array
+    {
+        return $this->call('EscPosPrinter.ConvertLogo', ['image' => $base64]);
+    }
+
     private function call(string $function, array $params = []): array
     {
         if (function_exists('nativephp_call')) {
@@ -139,6 +148,6 @@ class EscPosPrinter
             return json_decode($result, true) ?? [];
         }
 
-        return ['status' => false, 'message' => 'NativePHP bridge not available'];
+        return ['error' => 'not-in-app'];
     }
 }

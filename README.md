@@ -4,51 +4,61 @@ A [NativePHP Mobile](https://nativephp.com) plugin for talking to Bluetooth ESC/
 
 Composer package: `blutrixx/nativephp-escpos-printer`
 Repo: `joelnjoshkibona/nativephp-escpos-printer`
-Current release: `v1.0.0`
+Current release: `v2.0.0` (see [Upgrading from 1.x](#upgrading-from-1x))
 
 ## Requirements
 
-- PHP ^8.2
-- A Laravel app running under `nativephp/mobile` ^3.3 (enforced by `composer.json`; 4.x is not supported yet)
-- Android: pulls in `com.github.DantSu:ESCPOS-ThermalPrinter-Android:3.3.0` via JitPack (repository auto-registered by this plugin's manifest) and requests the Bluetooth permissions (see [Android manifest](#android-manifest) below).
+- PHP ^8.2 and `nativephp/mobile` ^4.0
+- Android: pulls in `com.github.DantSu:ESCPOS-ThermalPrinter-Android:3.3.0` via JitPack (repository auto-registered by this plugin's manifest) and declares the Bluetooth permissions (see [Android manifest](#android-manifest) below).
 - iOS: declares `NSBluetoothAlwaysUsageDescription` / `NSBluetoothPeripheralUsageDescription` and the `bluetooth-central` background mode.
 
 ## Installation
 
-Not on Packagist yet.
-
-**As a git submodule (how this repo itself consumes it):**
-
 ```bash
-git submodule add https://github.com/joelnjoshkibona/nativephp-escpos-printer.git packages/nativephp-escpos-printer
+composer require blutrixx/nativephp-escpos-printer:^2.0
 ```
 
-```json
-// composer.json
-{
-    "repositories": [
-        {"type": "path", "url": "packages/nativephp-escpos-printer"}
-    ],
-    "require": {
-        "blutrixx/nativephp-escpos-printer": "@dev"
-    }
-}
-```
+Laravel auto-discovers `EscPosPrinterServiceProvider`. List it in your app's `NativeServiceProvider::plugins()` so it is compiled into the native build.
 
-**Without a submodule:**
+## Calling it from a web view
 
-```json
-{
-    "repositories": [
-        {"type": "vcs", "url": "https://github.com/joelnjoshkibona/nativephp-escpos-printer"}
-    ],
-    "require": {
-        "blutrixx/nativephp-escpos-printer": "^1.0"
-    }
-}
-```
+Every function is also a bridge function, so a Vue/React interface inside the app can call it directly with NativePHP's bridge (`POST /_native/api/call` with `{ method, params }`), no PHP route needed:
 
-Laravel auto-discovers `EscPosPrinterServiceProvider`.
+| Function | Params | Answer |
+|---|---|---|
+| `EscPosPrinter.Status` | | `{ bluetooth: on\|off\|none, granted, scan, connected, device }` |
+| `EscPosPrinter.CheckPermissions` | | `{ granted, scan }`: may use paired printers / may search for new ones |
+| `EscPosPrinter.RequestPermissions` | | `{ granted, asked }`: asks Android for what is missing (Android 12+: one "nearby devices" question); read the answer later with Status |
+| `EscPosPrinter.EnableBluetooth` | | `{ enabled: true }`, or `{ enabled: false, asked: true }` while Android's "turn on Bluetooth?" question shows |
+| `EscPosPrinter.Scan` | | `{ started }`: a 20-second search; the paired devices are listed at once |
+| `EscPosPrinter.Found` | | `{ scanning, devices: [{ name, address, bond: none\|bonding\|bonded, likely }] }`, likely printers first |
+| `EscPosPrinter.StopScan` | | `{ stopped }` |
+| `EscPosPrinter.Pair` | `address` | `{ bond: bonding\|bonded }`; Android asks the printer's PIN when it has one. Poll Found until `bonded` |
+| `EscPosPrinter.GetPrinters` | | `{ printers: [{ name, address }] }`: the paired devices only |
+| `EscPosPrinter.Connect` | `address?` | `{ device, address }`; without an address, the first paired device that answers |
+| `EscPosPrinter.IsConnected` | | `{ connected, device }` |
+| `EscPosPrinter.Print` | `commands` | `{ printed }` |
+| `EscPosPrinter.TestPrint` | `title?` | `{ printed }` |
+| `EscPosPrinter.ConvertLogo` | `image` (base64) or `filename` | `{ hex }`, to put between `<img>` and `</img>` |
+| `EscPosPrinter.Disconnect` | | `{ disconnected }` |
+
+## Errors
+
+A failed call answers `{ error: <code> }`, always one of these short codes (never a sentence, never data from the print), so an app can translate them:
+
+| Code | Meaning |
+|---|---|
+| `permission` | The Bluetooth permission is not granted (call RequestPermissions) |
+| `no-bluetooth` | The phone has no Bluetooth |
+| `bluetooth-off` | Bluetooth is switched off |
+| `no-printer` | No paired device answered (or none has the given address) |
+| `not-connected` | Print, TestPrint or ConvertLogo without a connected printer |
+| `print-failed` | The printer did not take the print |
+| `nothing-to-print` | Print without `commands` |
+| `no-logo` | ConvertLogo could not read the image |
+| `scan-failed` | Android would not start a search |
+| `pair-failed` | Pairing could not start (or a bad address) |
+| `not-in-app` | (PHP facade only) not running inside the native app |
 
 ## How the bridge works
 
@@ -66,7 +76,7 @@ EscPosPrinter::print("Hello, receipt!\n");
 
 Three native events still exist for cases where you want to react to connection state changing *outside* a direct method call (e.g. the printer disconnecting mid-session) — listen for these the same way described in `blutrixx/nativephp-device-utils`' README if you need them.
 
-## Logo printing — you must configure your own logo
+## Logo printing: you supply your own logo
 
 `print()` and `testPrint()` support a `{{LOGO}}` or `{{LOGO:filename.png}}` placeholder inside the ESC/POS command string, which gets swapped for the actual printed bitmap. **This package ships no default logo asset** — that's deliberate. It used to (an earlier, single-app version of this plugin hardcoded one brand's logo as the default), but a shared plugin can't sensibly default to any one app's branding, so:
 
@@ -80,6 +90,8 @@ EscPosPrinter::processLogoInCommands("[C]<img>{{LOGO:my-brand-logo.png}}</img>\n
 EscPosPrinter::processLogoInCommands("[C]<img>{{LOGO}}</img>\n");
 ```
 
+From a web view it is usually simpler to keep the logo in the interface's own code and pass the image itself: `EscPosPrinter.ConvertLogo` with `{ image: '<base64 PNG>' }` (PHP: `EscPosPrinter::convertLogoImage($base64)`), so nothing has to be bundled into the Android assets.
+
 If neither an explicit filename nor a configured default is available, the `{{LOGO}}` line is silently dropped from the print job — the receipt still prints, just without a logo, rather than falling back to any particular app's image.
 
 ## API reference
@@ -87,16 +99,17 @@ If neither an explicit filename nor a configured default is available, the `{{LO
 | Method | Returns | Notes |
 |---|---|---|
 | `checkPermissions()` | `array` | Bluetooth permission status |
-| `requestPermissions()` | `array` | Prompts for the Bluetooth permission |
-| `connect()` | `array` | Connects to the first bonded Bluetooth printer found |
+| `requestPermissions()` | `array` | Asks Android for BLUETOOTH_CONNECT (Android 12+); `{granted, asked}` |
+| `connect(?string $address)` | `array` | Connects to the paired printer with that address, else the first bonded printer that answers |
 | `disconnect()` | `array` | |
 | `isConnected()` | `bool` | |
 | `getPrinters()` | `array` | List of bonded Bluetooth devices |
 | `ensureConnected()` | `array` | Connects only if not already connected — safe to call before every print |
 | `print(string $commands)` | `array` | Connects first if needed, resolves any `{{LOGO}}` placeholder, strips empty `<img></img>` tags, then prints |
-| `testPrint()` | `array` | Prints a test receipt |
+| `testPrint(?string $title)` | `array` | Prints a test receipt |
 | `processLogoInCommands(string $commands)` | `string` | Resolves a `{{LOGO}}`/`{{LOGO:file.png}}` placeholder to hex; called automatically by `print()` |
 | `convertLogo(string $filename)` | `array` | Converts an image (from your app's bundled assets) to an ESC/POS hex string — `{hex: string}` on success |
+| `convertLogoImage(string $base64)` | `array` | The same from the image itself (base64 PNG/JPEG) |
 
 ```php
 use Blutrixx\EscPosPrinter\Facades\EscPosPrinter;
@@ -114,10 +127,16 @@ All under `Blutrixx\EscPosPrinter\Events\*`: `PrinterConnected`, `PrinterDisconn
 ## Android manifest
 
 ```
-BLUETOOTH, BLUETOOTH_ADMIN          (maxSdkVersion 30 — legacy, superseded by BLUETOOTH_CONNECT on API 31+)
-BLUETOOTH_CONNECT
+BLUETOOTH, BLUETOOTH_ADMIN          maxSdkVersion 30 (Android 11 and older; granted at install)
+BLUETOOTH_CONNECT                   Android 12+: use paired printers
+BLUETOOTH_SCAN (neverForLocation)   Android 12+: search for printers, without location
+ACCESS_FINE_LOCATION                maxSdkVersion 30: Android 11 and older need it to search
 ```
-The plugin only talks to already-bonded printers (no discovery), so `BLUETOOTH_SCAN` and the location permissions are not declared. The Bluetooth hardware feature is declared `required: false`, so the app still installs on devices without Bluetooth; printing simply fails there.
+On Android 12 and later the person sees one "nearby devices" question and never a location one. The Bluetooth hardware feature is declared `required: false`, so the app still installs on devices without Bluetooth; Status then says `bluetooth: none`.
+
+## Setting a printer up in the app
+
+A typical flow, all from the web view: `Status` → (`RequestPermissions` when `granted`/`scan` is false) → (`EnableBluetooth` when `bluetooth` is `off`) → `Scan`, then poll `Found` every second or so → the person taps a printer → `Pair` when its `bond` is `none`, poll `Found` until it is `bonded` → `Connect { address }` → `TestPrint`. Remember the address and pass it to `Connect` next time.
 
 ## Quick start
 
@@ -131,3 +150,12 @@ Route::post('/printer/print-receipt', function () {
     );
 });
 ```
+
+## Upgrading from 1.x
+
+- **Errors are codes now.** 1.x answered `{ error: "Bluetooth is not enabled" }` and similar sentences; 2.0 answers the codes in [Errors](#errors). Code that only checked `isset($r['error'])` keeps working; code that showed or matched the sentence must map the codes.
+- **RequestPermissions really asks.** 1.x only reported whether the permission was granted; 2.0 shows Android's permission question (Android 12+) and answers `{ granted: false, asked: true }` while it is open.
+- **Connect can take an address**, and answers `{ device, address }`; IsConnected names the device.
+- **Setting up in the app**: Status, EnableBluetooth, Scan, Found, StopScan and Pair are new, so a printer can be found and paired without leaving the app. The manifest adds BLUETOOTH_SCAN (neverForLocation) and, for Android 11 and older only, ACCESS_FINE_LOCATION.
+- **ConvertLogo can take the image itself** (`image`, base64) as well as a `filename`.
+- Needs `nativephp/mobile` ^4.0 (1.1 also allowed ^3.3).
