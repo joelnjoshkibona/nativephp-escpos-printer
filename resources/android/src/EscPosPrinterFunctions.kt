@@ -153,6 +153,8 @@ object EscPosPrinterFunctions {
     private var listener: BroadcastReceiver? = null
     private val main = Handler(Looper.getMainLooper())
     private const val SEARCH_SECONDS = 20L
+    /** When the current search window ends (0: none): discovery that Android ends sooner is started again until then. */
+    @Volatile private var searchUntil = 0L
     private val PRINTER_NAME = Regex("print|pos|rpp|mtp|pt-?\\d|thermal|receipt|m1k|zj-|gp-|xp-|bt-?p", RegexOption.IGNORE_CASE)
 
     /** A printer says so in its class, or in the name most cheap 58 mm ones carry. Only used to list likely ones first. */
@@ -191,9 +193,14 @@ object EscPosPrinterFunctions {
         val app = context.applicationContext
         listener = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
+                if (intent.action == BluetoothAdapter.ACTION_DISCOVERY_FINISHED) return discoveryEnded(c)
+                if (intent.action == BluetoothAdapter.ACTION_DISCOVERY_STARTED) return Log.d(TAG, "discovery started").let {}
                 val device = deviceOf(intent) ?: return
                 when (intent.action) {
-                    BluetoothDevice.ACTION_FOUND, BluetoothDevice.ACTION_NAME_CHANGED -> remember(device, intent.getStringExtra(BluetoothDevice.EXTRA_NAME))
+                    BluetoothDevice.ACTION_FOUND, BluetoothDevice.ACTION_NAME_CHANGED -> {
+                        remember(device, intent.getStringExtra(BluetoothDevice.EXTRA_NAME))
+                        Log.d(TAG, "heard ${intent.action?.substringAfterLast('.')} (${synchronized(seen) { seen.size }} so far)")
+                    }
                     BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
                         val now = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                         val before = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
@@ -209,13 +216,39 @@ object EscPosPrinterFunctions {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothDevice.ACTION_NAME_CHANGED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
         }
         ContextCompat.registerReceiver(app, listener, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     @SuppressLint("MissingPermission")
     private fun stopSearch(adapter: BluetoothAdapter?) {
+        searchUntil = 0L
         try { adapter?.takeIf { it.isDiscovering }?.cancelDiscovery() } catch (_: SecurityException) {}
+    }
+
+    /** Starts Android's discovery; one already running (Android's own Bluetooth screen, an earlier search) is cancelled first and given time to end, or the cancel lands after the start and ends it. */
+    @SuppressLint("MissingPermission")
+    private fun discover(adapter: BluetoothAdapter) {
+        try {
+            if (adapter.isDiscovering) {
+                adapter.cancelDiscovery()
+                main.postDelayed({ discover(adapter) }, 700)
+                Log.d(TAG, "a search was running: cancelled, starting again shortly")
+                return
+            }
+            Log.d(TAG, "discovery start: ${adapter.startDiscovery()}")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "discovery refused: permission")
+        }
+    }
+
+    /** Android ended discovery (each run lasts about 12 seconds): within the search window it starts again. */
+    private fun discoveryEnded(context: Context) {
+        val left = searchUntil - System.currentTimeMillis()
+        Log.d(TAG, "discovery finished (${synchronized(seen) { seen.size }} heard), ${if (left > 0) "starting again" else "search over"}")
+        if (left > 1500) adapter(context)?.let { a -> main.postDelayed({ if (searchUntil > System.currentTimeMillis()) discover(a) }, 300) }
     }
 
     /** none | bonding | bonded | failed (the last pairing was refused or timed out) */
@@ -243,9 +276,9 @@ object EscPosPrinterFunctions {
                 listen(context)
                 synchronized(seen) { seen.clear() }
                 adapter.bondedDevices?.forEach { remember(it) }
-                stopSearch(adapter)
-                if (!adapter.startDiscovery()) return mapOf("error" to "scan-failed")
                 main.removeCallbacksAndMessages(null)
+                searchUntil = System.currentTimeMillis() + SEARCH_SECONDS * 1000
+                discover(adapter)
                 main.postDelayed({ stopSearch(adapter) }, SEARCH_SECONDS * 1000)
                 mapOf("started" to true)
             } catch (e: SecurityException) {
@@ -272,7 +305,7 @@ object EscPosPrinterFunctions {
                         .thenByDescending { it["bond"] == "bonded" }
                         .thenByDescending { (it["name"] as String).isNotEmpty() }
                 )
-                mapOf("scanning" to adapter.isDiscovering, "devices" to devices)
+                mapOf("scanning" to (adapter.isDiscovering || searchUntil > System.currentTimeMillis()), "devices" to devices)
             } catch (e: SecurityException) {
                 mapOf("scanning" to false, "devices" to emptyList<Any>())
             }
