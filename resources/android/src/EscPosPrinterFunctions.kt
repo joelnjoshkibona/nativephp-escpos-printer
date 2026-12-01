@@ -219,7 +219,10 @@ object EscPosPrinterFunctions {
             addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
         }
-        ContextCompat.registerReceiver(app, listener, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // EXPORTED: Bluetooth's broadcasts come from the Bluetooth app (its own uid), not from "android", so a NOT_EXPORTED
+        // receiver never hears them on some devices (a Telpo M1K on Android 12 heard nothing). They are protected
+        // broadcasts: only the system can send them, so exporting lets no other app in.
+        ContextCompat.registerReceiver(app, listener, filter, ContextCompat.RECEIVER_EXPORTED)
     }
 
     @SuppressLint("MissingPermission")
