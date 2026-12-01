@@ -30,8 +30,8 @@ Every function is also a bridge function, so a Vue/React interface inside the ap
 | `EscPosPrinter.CheckPermissions` | | `{ granted, scan }`: may use paired printers / may search for new ones |
 | `EscPosPrinter.RequestPermissions` | | `{ granted, asked }`: asks Android for what is missing (Android 12+: one "nearby devices" question); read the answer later with Status |
 | `EscPosPrinter.EnableBluetooth` | | `{ enabled: true }`, or `{ enabled: false, asked: true }` while Android's "turn on Bluetooth?" question shows |
-| `EscPosPrinter.Scan` | | `{ started }`: a 20-second search for every Bluetooth device nearby, classic and low energy (2.1); the paired devices are listed at once |
-| `EscPosPrinter.Found` | | `{ scanning, devices: [{ name, address, bond: none\|bonding\|bonded\|failed, likely, kind: classic\|le\|dual\|unknown }] }`: every device heard, likely printers sorted first (none is left out). A name a device says only later is picked up (2.1) |
+| `EscPosPrinter.Scan` | | `{ started }`: a 20-second search (Android's discovery, as its own Bluetooth screen uses: classic devices and low-energy ones that say a name); the paired devices are listed at once |
+| `EscPosPrinter.Found` | | `{ scanning, devices: [{ name, address, bond: none\|bonding\|bonded\|failed, likely, kind: classic\|le\|dual\|unknown }] }`: the devices that say a name, as Android's own list (param `unnamed: true` keeps the others); likely printers sorted first. A name a device says only later is picked up (2.1) |
 | `EscPosPrinter.StopScan` | | `{ stopped }` |
 | `EscPosPrinter.Pair` | `address` | `{ bond: bonding\|bonded }`; Android asks the PIN when the device has one. Poll BondState until `bonded` (or `failed`) |
 | `EscPosPrinter.BondState` | `address` | `{ bond: none\|bonding\|bonded\|failed }`: `failed` when the last pairing was refused or timed out (2.1) |

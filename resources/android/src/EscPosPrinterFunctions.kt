@@ -6,9 +6,6 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -34,7 +31,8 @@ import com.nativephp.mobile.bridge.BridgeFunction
  * for the app's life.
  *
  * Setting a printer up from inside the app: Status, EnableBluetooth (Android's own "turn on Bluetooth?" question),
- * Scan + Found (every Bluetooth device nearby, classic and low-energy, paired ones first; likely printers sorted first),
+ * Scan + Found (the Bluetooth devices nearby that say a name, as Android's own "Pair new device" lists them; likely
+ * printers sorted first),
  * Pair (Android asks the PIN when the device has one) + BondState (how pairing went), Connect.
  * Permissions: Android 12 and later ask "nearby devices" (BLUETOOTH_CONNECT, BLUETOOTH_SCAN with neverForLocation, so no
  * location); older versions grant BLUETOOTH / BLUETOOTH_ADMIN at install and need location only to search.
@@ -215,32 +213,9 @@ object EscPosPrinterFunctions {
         ContextCompat.registerReceiver(app, listener, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
-    /* Low energy: classic discovery misses many devices that only speak Bluetooth LE, so a LE scan runs beside it. */
-    private var leScanning = false
-    private val leCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) = remember(result.device, result.scanRecord?.deviceName)
-        override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach { remember(it.device, it.scanRecord?.deviceName) }
-        override fun onScanFailed(errorCode: Int) { leScanning = false; Log.w(TAG, "low-energy scan failed: $errorCode") }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startLe(adapter: BluetoothAdapter) {
-        try {
-            val scanner = adapter.bluetoothLeScanner ?: return
-            if (leScanning) scanner.stopScan(leCallback)
-            scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), leCallback)
-            leScanning = true
-        } catch (e: Exception) {
-            leScanning = false
-            Log.w(TAG, "low-energy scan not started: ${e.javaClass.simpleName}")
-        }
-    }
-
     @SuppressLint("MissingPermission")
     private fun stopSearch(adapter: BluetoothAdapter?) {
         try { adapter?.takeIf { it.isDiscovering }?.cancelDiscovery() } catch (_: SecurityException) {}
-        if (leScanning) try { adapter?.bluetoothLeScanner?.stopScan(leCallback) } catch (_: Exception) {}
-        leScanning = false
     }
 
     /** none | bonding | bonded | failed (the last pairing was refused or timed out) */
@@ -252,7 +227,12 @@ object EscPosPrinterFunctions {
         }
     } catch (e: IllegalArgumentException) { "none" }
 
-    /** Starts a search, classic and low energy (it stops by itself after 20 seconds); the paired devices are listed straight away. { started } | { error } */
+    /**
+     * Starts a search (it stops by itself after 20 seconds); the paired devices are listed straight away. { started } | { error }
+     * Android's discovery, as its own Bluetooth screen uses: it finds classic devices and low-energy ones that say a name.
+     * A separate low-energy scan was tried and dropped: it flooded the list with nameless beacons and phones (their
+     * addresses change) and starved the classic search printers answer on.
+     */
     class Scan(private val context: Context) : BridgeFunction {
         @SuppressLint("MissingPermission")
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
@@ -264,9 +244,7 @@ object EscPosPrinterFunctions {
                 synchronized(seen) { seen.clear() }
                 adapter.bondedDevices?.forEach { remember(it) }
                 stopSearch(adapter)
-                val classic = adapter.startDiscovery()
-                startLe(adapter)
-                if (!classic && !leScanning) return mapOf("error" to "scan-failed")
+                if (!adapter.startDiscovery()) return mapOf("error" to "scan-failed")
                 main.removeCallbacksAndMessages(null)
                 main.postDelayed({ stopSearch(adapter) }, SEARCH_SECONDS * 1000)
                 mapOf("started" to true)
@@ -276,13 +254,17 @@ object EscPosPrinterFunctions {
         }
     }
 
-    /** What the search has so far: { scanning, devices: [{ name, address, bond: none|bonding|bonded|failed, likely, kind }] }, likely printers first. */
+    /**
+     * What the search has so far: { scanning, devices: [{ name, address, bond: none|bonding|bonded|failed, likely, kind }] },
+     * likely printers first. Devices that never said a name are left out, as Android's own list does ({ unnamed: true } keeps them).
+     */
     class Found(private val context: Context) : BridgeFunction {
         @SuppressLint("MissingPermission")
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
             val adapter = adapter(context) ?: return mapOf("scanning" to false, "devices" to emptyList<Any>())
             return try {
-                val heard = synchronized(seen) { seen.values.toList() }
+                val unnamed = parameters["unnamed"] == true
+                val heard = synchronized(seen) { seen.values.toList() }.filter { unnamed || it.name.isNotBlank() }
                 val devices = heard.map {
                     mapOf("name" to it.name, "address" to it.address, "bond" to bondOf(adapter, it.address), "likely" to it.likely, "kind" to it.kind)
                 }.sortedWith(
@@ -290,7 +272,7 @@ object EscPosPrinterFunctions {
                         .thenByDescending { it["bond"] == "bonded" }
                         .thenByDescending { (it["name"] as String).isNotEmpty() }
                 )
-                mapOf("scanning" to (adapter.isDiscovering || leScanning), "devices" to devices)
+                mapOf("scanning" to adapter.isDiscovering, "devices" to devices)
             } catch (e: SecurityException) {
                 mapOf("scanning" to false, "devices" to emptyList<Any>())
             }

@@ -95,7 +95,7 @@
             "android_params": [
                 "context"
             ],
-            "description": "Starts a 20-second search for every Bluetooth device nearby, classic and low energy; paired devices are listed at once { started } | { error }"
+            "description": "Starts a 20-second search (Android discovery, as its own Bluetooth screen); paired devices are listed at once { started } | { error }"
         },
         {
             "name": "EscPosPrinter.Found",
@@ -103,7 +103,7 @@
             "android_params": [
                 "context"
             ],
-            "description": "The search so far { scanning, devices: [{ name, address, bond: none|bonding|bonded|failed, likely, kind: classic|le|dual|unknown }] }, likely printers first"
+            "description": "The search so far { scanning, devices: [{ name, address, bond: none|bonding|bonded|failed, likely, kind: classic|le|dual|unknown }] }: devices that say a name ({ unnamed: true } keeps the others), likely printers first"
         },
         {
             "name": "EscPosPrinter.StopScan",
