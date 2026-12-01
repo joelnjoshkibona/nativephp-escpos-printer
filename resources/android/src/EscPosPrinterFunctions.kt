@@ -6,6 +6,9 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -31,7 +34,8 @@ import com.nativephp.mobile.bridge.BridgeFunction
  * for the app's life.
  *
  * Setting a printer up from inside the app: Status, EnableBluetooth (Android's own "turn on Bluetooth?" question),
- * Scan + Found (paired printers and the ones nearby), Pair (Android asks the printer's PIN when it has one), Connect.
+ * Scan + Found (every Bluetooth device nearby, classic and low-energy, paired ones first; likely printers sorted first),
+ * Pair (Android asks the PIN when the device has one) + BondState (how pairing went), Connect.
  * Permissions: Android 12 and later ask "nearby devices" (BLUETOOTH_CONNECT, BLUETOOTH_SCAN with neverForLocation, so no
  * location); older versions grant BLUETOOTH / BLUETOOTH_ADMIN at install and need location only to search.
  *
@@ -142,43 +146,113 @@ object EscPosPrinterFunctions {
 
     /* ---------------------------------------------------------------- searching and pairing (from DevBiz D212) */
 
-    private class Seen(val name: String, val address: String, val likely: Boolean)
+    private class Seen(val name: String, val address: String, val likely: Boolean, val kind: String)
 
     /** Devices of the current search (paired ones first, then each one heard), in that order; read by Found. */
     private val seen = LinkedHashMap<String, Seen>()
+    /** Addresses whose last pairing went from "pairing" back to "not paired" (refused, wrong PIN, timed out). */
+    private val pairFailed = HashSet<String>()
     private var listener: BroadcastReceiver? = null
     private val main = Handler(Looper.getMainLooper())
     private const val SEARCH_SECONDS = 20L
+    private val PRINTER_NAME = Regex("print|pos|rpp|mtp|pt-?\\d|thermal|receipt|m1k|zj-|gp-|xp-|bt-?p", RegexOption.IGNORE_CASE)
 
     /** A printer says so in its class, or in the name most cheap 58 mm ones carry. Only used to list likely ones first. */
     @SuppressLint("MissingPermission")
-    private fun looksLikePrinter(device: BluetoothDevice): Boolean {
+    private fun looksLikePrinter(device: BluetoothDevice, name: String): Boolean {
         val major = try { device.bluetoothClass?.majorDeviceClass } catch (e: SecurityException) { null }
-        if (major == BluetoothClass.Device.Major.IMAGING) return true
-        val name = try { device.name } catch (e: SecurityException) { null } ?: return false
-        return Regex("print|pos|rpp|mtp|pt-?\\d|thermal|receipt|m1k|zj-|gp-|xp-|bt-?p", RegexOption.IGNORE_CASE).containsMatchIn(name)
+        return major == BluetoothClass.Device.Major.IMAGING || (name.isNotEmpty() && PRINTER_NAME.containsMatchIn(name))
     }
 
-    private fun remember(device: BluetoothDevice) {
-        val name = try { device.name } catch (e: SecurityException) { null }.orEmpty()
-        synchronized(seen) { seen[device.address] = Seen(name, device.address, looksLikePrinter(device)) }
+    /** classic | le (low energy) | dual | unknown */
+    private fun kindOf(device: BluetoothDevice): String = try {
+        when (device.type) {
+            BluetoothDevice.DEVICE_TYPE_CLASSIC -> "classic"
+            BluetoothDevice.DEVICE_TYPE_LE -> "le"
+            BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
+            else -> "unknown"
+        }
+    } catch (e: SecurityException) { "unknown" }
+
+    /** Notes a device; a name heard now (or before) is kept, as many devices only say it after the first sighting. */
+    @SuppressLint("MissingPermission")
+    private fun remember(device: BluetoothDevice, heardName: String? = null) {
+        val own = try { device.name } catch (e: SecurityException) { null }
+        synchronized(seen) {
+            val name = heardName?.takeIf { it.isNotBlank() } ?: own?.takeIf { it.isNotBlank() } ?: seen[device.address]?.name.orEmpty()
+            seen[device.address] = Seen(name, device.address, looksLikePrinter(device, name), kindOf(device))
+        }
     }
 
+    @Suppress("DEPRECATION")
+    private fun deviceOf(intent: Intent): BluetoothDevice? = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+
+    /** Classic discovery: found, a name that came later, and how pairing went. */
     private fun listen(context: Context) {
         if (listener != null) return
         val app = context.applicationContext
         listener = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
-                if (intent.action != BluetoothDevice.ACTION_FOUND) return
-                @Suppress("DEPRECATION")
-                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-                remember(device)
+                val device = deviceOf(intent) ?: return
+                when (intent.action) {
+                    BluetoothDevice.ACTION_FOUND, BluetoothDevice.ACTION_NAME_CHANGED -> remember(device, intent.getStringExtra(BluetoothDevice.EXTRA_NAME))
+                    BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                        val now = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                        val before = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                        synchronized(pairFailed) {
+                            if (now == BluetoothDevice.BOND_NONE && before == BluetoothDevice.BOND_BONDING) pairFailed.add(device.address)
+                            if (now == BluetoothDevice.BOND_BONDED) pairFailed.remove(device.address)
+                        }
+                    }
+                }
             }
         }
-        ContextCompat.registerReceiver(app, listener, IntentFilter(BluetoothDevice.ACTION_FOUND), ContextCompat.RECEIVER_NOT_EXPORTED)
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_NAME_CHANGED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        ContextCompat.registerReceiver(app, listener, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
-    /** Starts a search (it stops by itself after 20 seconds); the paired devices are listed straight away. { started } | { error } */
+    /* Low energy: classic discovery misses many devices that only speak Bluetooth LE, so a LE scan runs beside it. */
+    private var leScanning = false
+    private val leCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) = remember(result.device, result.scanRecord?.deviceName)
+        override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach { remember(it.device, it.scanRecord?.deviceName) }
+        override fun onScanFailed(errorCode: Int) { leScanning = false; Log.w(TAG, "low-energy scan failed: $errorCode") }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLe(adapter: BluetoothAdapter) {
+        try {
+            val scanner = adapter.bluetoothLeScanner ?: return
+            if (leScanning) scanner.stopScan(leCallback)
+            scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), leCallback)
+            leScanning = true
+        } catch (e: Exception) {
+            leScanning = false
+            Log.w(TAG, "low-energy scan not started: ${e.javaClass.simpleName}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopSearch(adapter: BluetoothAdapter?) {
+        try { adapter?.takeIf { it.isDiscovering }?.cancelDiscovery() } catch (_: SecurityException) {}
+        if (leScanning) try { adapter?.bluetoothLeScanner?.stopScan(leCallback) } catch (_: Exception) {}
+        leScanning = false
+    }
+
+    /** none | bonding | bonded | failed (the last pairing was refused or timed out) */
+    private fun bondOf(adapter: BluetoothAdapter, address: String): String = try {
+        when (adapter.getRemoteDevice(address).bondState) {
+            BluetoothDevice.BOND_BONDED -> "bonded"
+            BluetoothDevice.BOND_BONDING -> "bonding"
+            else -> if (synchronized(pairFailed) { address in pairFailed }) "failed" else "none"
+        }
+    } catch (e: IllegalArgumentException) { "none" }
+
+    /** Starts a search, classic and low energy (it stops by itself after 20 seconds); the paired devices are listed straight away. { started } | { error } */
     class Scan(private val context: Context) : BridgeFunction {
         @SuppressLint("MissingPermission")
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
@@ -189,9 +263,12 @@ object EscPosPrinterFunctions {
                 listen(context)
                 synchronized(seen) { seen.clear() }
                 adapter.bondedDevices?.forEach { remember(it) }
-                if (adapter.isDiscovering) adapter.cancelDiscovery()
-                if (!adapter.startDiscovery()) return mapOf("error" to "scan-failed")
-                main.postDelayed({ try { if (adapter.isDiscovering) adapter.cancelDiscovery() } catch (_: SecurityException) {} }, SEARCH_SECONDS * 1000)
+                stopSearch(adapter)
+                val classic = adapter.startDiscovery()
+                startLe(adapter)
+                if (!classic && !leScanning) return mapOf("error" to "scan-failed")
+                main.removeCallbacksAndMessages(null)
+                main.postDelayed({ stopSearch(adapter) }, SEARCH_SECONDS * 1000)
                 mapOf("started" to true)
             } catch (e: SecurityException) {
                 mapOf("error" to "permission")
@@ -199,7 +276,7 @@ object EscPosPrinterFunctions {
         }
     }
 
-    /** What the search has so far: { scanning, devices: [{ name, address, bond: none|bonding|bonded, likely }] }, printers first. */
+    /** What the search has so far: { scanning, devices: [{ name, address, bond: none|bonding|bonded|failed, likely, kind }] }, likely printers first. */
     class Found(private val context: Context) : BridgeFunction {
         @SuppressLint("MissingPermission")
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
@@ -207,18 +284,13 @@ object EscPosPrinterFunctions {
             return try {
                 val heard = synchronized(seen) { seen.values.toList() }
                 val devices = heard.map {
-                    val state = when (adapter.getRemoteDevice(it.address).bondState) {
-                        BluetoothDevice.BOND_BONDED -> "bonded"
-                        BluetoothDevice.BOND_BONDING -> "bonding"
-                        else -> "none"
-                    }
-                    mapOf("name" to it.name, "address" to it.address, "bond" to state, "likely" to it.likely)
+                    mapOf("name" to it.name, "address" to it.address, "bond" to bondOf(adapter, it.address), "likely" to it.likely, "kind" to it.kind)
                 }.sortedWith(
                     compareByDescending<Map<String, Any>> { it["likely"] as Boolean }
                         .thenByDescending { it["bond"] == "bonded" }
                         .thenByDescending { (it["name"] as String).isNotEmpty() }
                 )
-                mapOf("scanning" to adapter.isDiscovering, "devices" to devices)
+                mapOf("scanning" to (adapter.isDiscovering || leScanning), "devices" to devices)
             } catch (e: SecurityException) {
                 mapOf("scanning" to false, "devices" to emptyList<Any>())
             }
@@ -228,7 +300,7 @@ object EscPosPrinterFunctions {
     class StopScan(private val context: Context) : BridgeFunction {
         @SuppressLint("MissingPermission")
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
-            try { adapter(context)?.takeIf { it.isDiscovering }?.cancelDiscovery() } catch (_: SecurityException) {}
+            stopSearch(adapter(context))
             return mapOf("stopped" to true)
         }
     }
@@ -245,7 +317,9 @@ object EscPosPrinterFunctions {
             return try {
                 val device = adapter.getRemoteDevice(address)
                 if (device.bondState == BluetoothDevice.BOND_BONDED) return mapOf("bond" to "bonded")
-                if (adapter.isDiscovering) adapter.cancelDiscovery() // pairing is slow and unreliable while searching
+                listen(context) // to hear how the pairing goes (BondState)
+                synchronized(pairFailed) { pairFailed.remove(address) }
+                stopSearch(adapter) // pairing is slow and unreliable while searching
                 if (device.bondState != BluetoothDevice.BOND_BONDING && !device.createBond()) return mapOf("error" to "pair-failed")
                 mapOf("bond" to "bonding")
             } catch (e: SecurityException) {
@@ -256,12 +330,27 @@ object EscPosPrinterFunctions {
         }
     }
 
+    /** How pairing with { address } stands: { bond: none|bonding|bonded|failed } | { error }. Poll it after Pair. */
+    class BondState(private val context: Context) : BridgeFunction {
+        override fun execute(parameters: Map<String, Any>): Map<String, Any> {
+            val address = (parameters["address"] as? String)?.trim().orEmpty()
+            if (!BluetoothAdapter.checkBluetoothAddress(address)) return mapOf("error" to "pair-failed")
+            val adapter = adapter(context) ?: return mapOf("error" to "no-bluetooth")
+            if (!hasPermissions(context)) return mapOf("error" to "permission")
+            return try { mapOf("bond" to bondOf(adapter, address)) } catch (e: SecurityException) { mapOf("error" to "permission") }
+        }
+    }
+
     class Connect(private val context: Context) : BridgeFunction {
         override fun execute(parameters: Map<String, Any>): Map<String, Any> {
             val (devices, error) = bonded(context)
             if (error != null) return mapOf("error" to error)
-            val wanted = (parameters["address"] as? String)?.takeIf { it.isNotEmpty() }
-            val candidates = if (wanted != null) devices.filter { it.address == wanted } else devices
+            val wanted = (parameters["address"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            // a device asked for by address is tried even when it is not paired: some printers built into terminals
+            // (Telpo) never finish pairing but take a connection
+            val unpaired = wanted?.takeIf { w -> devices.none { it.address == w } && BluetoothAdapter.checkBluetoothAddress(w) }
+                ?.let { w -> try { adapter(context)?.getRemoteDevice(w) } catch (e: IllegalArgumentException) { null } }
+            val candidates = if (wanted != null) devices.filter { it.address == wanted } + listOfNotNull(unpaired) else devices
             if (candidates.isEmpty()) return mapOf("error" to "no-printer")
 
             for (device in candidates) {

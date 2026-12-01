@@ -23,7 +23,7 @@
             "android_params": [
                 "context"
             ],
-            "description": "Connects to a paired printer: { address } when given, else the first paired device that answers. { device, address } | { error }"
+            "description": "Connects to { address } (tried even when not paired), else the first paired device that answers. { device, address } | { error }"
         },
         {
             "name": "EscPosPrinter.Disconnect",
@@ -95,7 +95,7 @@
             "android_params": [
                 "context"
             ],
-            "description": "Starts a 20-second search; paired devices are listed at once { started } | { error }"
+            "description": "Starts a 20-second search for every Bluetooth device nearby, classic and low energy; paired devices are listed at once { started } | { error }"
         },
         {
             "name": "EscPosPrinter.Found",
@@ -103,7 +103,7 @@
             "android_params": [
                 "context"
             ],
-            "description": "The search so far { scanning, devices: [{ name, address, bond: none|bonding|bonded, likely }] }, printers first"
+            "description": "The search so far { scanning, devices: [{ name, address, bond: none|bonding|bonded|failed, likely, kind: classic|le|dual|unknown }] }, likely printers first"
         },
         {
             "name": "EscPosPrinter.StopScan",
@@ -119,7 +119,15 @@
             "android_params": [
                 "context"
             ],
-            "description": "Pairs with { address } (Android asks the PIN when needed) { bond: bonding|bonded } | { error }"
+            "description": "Pairs with { address } (Android asks the PIN when needed) { bond: bonding|bonded } | { error }; poll BondState for the result"
+        },
+        {
+            "name": "EscPosPrinter.BondState",
+            "android": "com.blutrixx.plugins.escposprinter.EscPosPrinterFunctions.BondState",
+            "android_params": [
+                "context"
+            ],
+            "description": "How pairing with { address } stands { bond: none|bonding|bonded|failed } | { error }"
         }
     ],
     "events": [
